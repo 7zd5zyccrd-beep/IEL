@@ -3,6 +3,13 @@
   Einkaufszettel
 
   Änderungsliste
+  v0.21 · 17.12.2026 · Knopf „Wo ist es günstig?“ unter dem Zettel: zeigt für diese
+                      und nächste Woche, welche offenen Artikel bei Globus,
+                      Kaufland, Lidl, Aldi Nord und Penny im Prospekt stehen
+                      (Kaufland und Lidl aus den Prospektbildern gelesen). Nur
+                      Prospektpreise, keine App- oder Kartenpreise. Die Angebote
+                      holt ein täglicher Ablauf auf GitHub (angebote/abruf.py)
+                      in angebote.json.
   v0.20 · 07.10.2026 · Der Hinweis „Keine Verbindung“ erscheint nicht mehr beim
                       Start, sondern nur noch, wenn Änderungen gemacht wurden, die
                       wegen fehlender Verbindung noch nicht gespeichert sind.
@@ -328,6 +335,21 @@ button{background:none;border:0;padding:0;cursor:pointer}
 .sheetknoepfe button{flex:1;min-height:52px;border-radius:var(--rand);font-size:17px;font-weight:600}
 .weg{background:var(--karte);border:1px solid var(--linie);color:var(--warnung)}
 .ok{background:var(--akzent);color:#fff}
+/* Preisvergleich */
+.sheet.lang{max-height:86vh;overflow-y:auto;-webkit-overflow-scrolling:touch}
+.sheet .reiter{margin:0 0 14px}
+.markt{margin:0 0 16px}
+.markt h4{display:flex;align-items:baseline;gap:8px;margin:0 0 7px;font-size:16px;font-weight:650}
+.markt h4 .anzahl{margin-left:auto;font-size:13px;font-weight:600;color:var(--akzent);white-space:nowrap}
+.treffer{display:flex;gap:10px;align-items:flex-start;padding:10px 14px;border-top:1px solid var(--linie)}
+.treffer:first-child{border-top:0}
+.treffer .was{flex:1;min-width:0}
+.treffer .artikel{font-size:15px;font-weight:600}
+.treffer .angebot{font-size:13px;color:var(--matt);margin-top:1px}
+.treffer .preis{font-size:16px;font-weight:650;white-space:nowrap;text-align:right}
+.treffer .statt{display:block;font-size:12px;font-weight:400;color:var(--matt);text-decoration:line-through}
+.treffer[data-ungefaehr="1"] .artikel::after{content:" · ähnlich";font-weight:400;color:var(--matt);font-size:13px}
+.preisfuss{margin:6px 0 14px;font-size:12px;color:var(--matt);line-height:1.45}
 .hinweis{
   position:fixed;left:16px;right:16px;bottom:calc(84px + var(--sicher-unten));z-index:50;
   padding:12px 16px;border-radius:var(--rand);background:var(--hinweis-grund);color:var(--hinweis-text);
@@ -525,6 +547,20 @@ button{background:none;border:0;padding:0;cursor:pointer}
   <div class="sheetknoepfe">
     <button class="weg" id="leerenNein">Zurück</button>
     <button class="ok" id="leerenJa">Leeren</button>
+  </div>
+</div>
+
+<div class="sheet lang" id="sheetPreise" role="dialog" aria-modal="true" aria-labelledby="preiseTitel">
+  <h3 id="preiseTitel">Wo ist es günstig?</h3>
+  <p class="unterzeile" id="preiseUnter">Offene Artikel im Prospekt</p>
+  <div class="reiter" role="tablist">
+    <button id="preiseDiese" role="tab" aria-selected="true">Diese Woche</button>
+    <button id="preiseNaechste" role="tab" aria-selected="false">Nächste Woche</button>
+  </div>
+  <div id="preiseListe"></div>
+  <p class="preisfuss" id="preiseFuss"></p>
+  <div class="sheetknoepfe">
+    <button class="ok" id="preiseZu">Schließen</button>
   </div>
 </div>
 
@@ -1412,12 +1448,165 @@ function zettelZeichnen(){
     kasten.appendChild(liste);
     ziel.appendChild(kasten);
   });
+  const preise = document.createElement("button");
+  preise.className = "mehr";
+  preise.textContent = "Wo ist es günstig?";
+  preise.onclick = preiseOeffnen;
+  ziel.appendChild(preise);
   const teilen = document.createElement("button");
   teilen.className = "mehr";
   teilen.textContent = "Zettel teilen";
   teilen.onclick = zettelTeilen;
   ziel.appendChild(teilen);
 }
+
+/* ============ Preisvergleich: Prospektangebote der Märkte ============
+   angebote.json schreibt ein täglicher Ablauf auf GitHub (angebote/abruf.py) in den
+   Branch „angebote-daten“. Nur Prospektpreise, App- und Kartenpreise sind schon draußen. */
+const ANGEBOTE_URL = "https://raw.githubusercontent.com/7zd5zyccrd-beep/IEL/angebote-daten/angebote.json";
+const SP_ANGEBOTE = "einkauf.angebote";
+let ANGEBOTE = null, preiseWoche = 0;
+
+async function angeboteLaden(){
+  if(!ANGEBOTE){
+    try{ ANGEBOTE = JSON.parse(localStorage.getItem(SP_ANGEBOTE)||"null"); }catch(f){ ANGEBOTE = null; }
+  }
+  const alt = !ANGEBOTE || Date.now() - (ANGEBOTE.geholt||0) > 3*3600*1000;
+  if(alt){
+    try{
+      const r = await fetch(ANGEBOTE_URL, {cache:"no-cache"});
+      if(r.ok){
+        ANGEBOTE = await r.json(); ANGEBOTE.geholt = Date.now();
+        try{ localStorage.setItem(SP_ANGEBOTE, JSON.stringify(ANGEBOTE)); }catch(f){}
+      }
+    }catch(f){ /* ohne Verbindung: letzte Kopie zeigen */ }
+  }
+  return ANGEBOTE;
+}
+
+/* Wörter vergleichbar machen: klein, ohne Satzzeichen, grobe Endungen weg (Bananen ~ Banane) */
+function woerter(text){
+  // Bindestrich-Wörter bleiben eins: „Kaffee-Milch“ ist keine Milch und kein Kaffee
+  return text.toLowerCase().replace(/\(.*?\)/g," ").split(/[^a-zäöüß0-9-]+/)
+    .filter(w=>!w.endsWith("-"))            // „Kaffee- oder Teebereiter“: „Kaffee-“ ist nur ein Wortteil
+    .map(w=>w.replace(/^-+/,"")).filter(w=>w.length>1);
+}
+function stamm(w){
+  for(const e of ["en","er","n","e","s"]) if(w.length>4 && w.endsWith(e)) return w.slice(0,-e.length);
+  return w;
+}
+/* 3 = gleiches Wort als Hauptwort des Titels („Mövenpick Kaffee“), 2 = gleiches Wort irgendwo,
+   1 = Wort steckt am Ende eines längeren (Markenbutter), 0 = nichts */
+function passt(artikelName, angebotText){
+  const gesucht = woerter(artikelName), da = woerter(angebotText);
+  if(!gesucht.length) return 0;
+  const vorne = woerter(angebotText.split(/,| oder | und | mit | \+ /)[0]);
+  const haupt = vorne.length ? stamm(vorne[vorne.length-1]) : "";
+  let wert = gesucht.length===1 && stamm(gesucht[0])===haupt ? 3 : 2;
+  for(const g of gesucht){
+    if(da.some(w=>stamm(w)===stamm(g))) continue;
+    if(g.length>=4 && da.some(w=>w.length>g.length && w.replace(/-/g,"").endsWith(stamm(g)))){ wert = 1; continue; }
+    return 0;
+  }
+  return wert;
+}
+function isoTag(d){ return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0"); }
+/* Diese Woche: heute bis Samstag (sonntags die kommende Woche); nächste Woche: Mo–Sa danach */
+function wochenFenster(welche){
+  const heute = new Date(); heute.setHours(12,0,0,0);
+  const bisSa = 6 - heute.getDay();   // So=0 … Sa=6
+  const samstag = new Date(heute); samstag.setDate(heute.getDate()+bisSa);
+  if(welche===0) return [isoTag(heute), isoTag(samstag)];
+  const mo = new Date(samstag); mo.setDate(samstag.getDate()+2);
+  const sa = new Date(samstag); sa.setDate(samstag.getDate()+7);
+  return [isoTag(mo), isoTag(sa)];
+}
+const euro = x => x.toFixed(2).replace(".",",")+" €";
+const tagKurz = iso => { const [j,m,t] = iso.split("-"); return t+"."+m+"."; };
+
+async function preiseOeffnen(){
+  $("preiseListe").innerHTML = '<div class="leer">Angebote werden geladen …</div>';
+  $("preiseFuss").textContent = "";
+  blattOeffnen($("sheetPreise"));
+  await angeboteLaden();
+  preiseZeichnen();
+}
+function preiseZeichnen(){
+  $("preiseDiese").setAttribute("aria-selected", preiseWoche===0);
+  $("preiseNaechste").setAttribute("aria-selected", preiseWoche===1);
+  const ziel = $("preiseListe");
+  ziel.innerHTML = "";
+  if(!ANGEBOTE){
+    ziel.innerHTML = '<div class="leer">Die Angebote konnten nicht geladen werden. Besteht eine Verbindung?</div>';
+    return;
+  }
+  const [von, bis] = wochenFenster(preiseWoche);
+  $("preiseUnter").textContent = "Offene Artikel im Prospekt · "+tagKurz(von)+"–"+tagKurz(bis);
+  const offen = zettelListe().filter(id=>!ZETTEL[id].ab);
+  const inWoche = ANGEBOTE.angebote.filter(a=>(a.von||"")<=bis && (a.bis||"9999")>=von);
+
+  const ergebnisse = ANGEBOTE.maerkte.map(m=>{
+    const hier = inWoche.filter(a=>a.m===m.id);
+    const treffer = [];
+    offen.forEach(id=>{
+      const name = ARTIKEL[id].n;
+      let beste = null;
+      hier.forEach(a=>{
+        const w = passt(name, a.t);
+        if(!w) return;
+        if(!beste || w>beste.w || (w===beste.w && a.p<beste.a.p)) beste = {w, a};
+      });
+      if(beste) treffer.push({name, ...beste});
+    });
+    treffer.sort((x,y)=>y.w-x.w);
+    const genau = treffer.filter(t=>t.w>=2).length;
+    const gespart = treffer.reduce((s,t)=>s + (t.w>=2 && t.a.s ? t.a.s - t.a.p : 0), 0);
+    return {m, treffer, genau, gespart, leer: !hier.length};
+  }).sort((x,y)=>y.genau-x.genau || y.treffer.length-x.treffer.length);
+
+  if(!offen.length){
+    ziel.innerHTML = '<div class="leer">Auf dem Zettel ist nichts mehr offen.</div>';
+  }else ergebnisse.forEach(e=>{
+    const box = document.createElement("section");
+    box.className = "markt";
+    const h = document.createElement("h4");
+    h.appendChild(document.createTextNode(e.m.name));
+    const n = document.createElement("span"); n.className = "anzahl";
+    n.textContent = e.leer ? "noch kein Prospekt"
+                  : e.genau+" von "+offen.length+(e.gespart>0.005 ? " · spart "+euro(e.gespart) : "");
+    h.appendChild(n); box.appendChild(h);
+    if(e.treffer.length){
+      const liste = document.createElement("div"); liste.className = "posten";
+      e.treffer.forEach(t=>{
+        const z = document.createElement("div"); z.className = "treffer";
+        if(t.w===1) z.dataset.ungefaehr = "1";
+        const was = document.createElement("div"); was.className = "was";
+        const art = document.createElement("div"); art.className = "artikel"; art.textContent = t.name;
+        const ang = document.createElement("div"); ang.className = "angebot";
+        let text = t.a.t + (t.a.z ? " · "+t.a.z : "");
+        if(text.length > 95) text = text.slice(0, 92).replace(/[\s·,]+\S*$/,"") + " …";
+        ang.textContent = text + (t.a.von && t.a.von>von ? " · ab "+tagKurz(t.a.von) : "");
+        was.appendChild(art); was.appendChild(ang);
+        const pr = document.createElement("div"); pr.className = "preis"; pr.textContent = euro(t.a.p);
+        if(t.a.s){ const s = document.createElement("span"); s.className = "statt"; s.textContent = euro(t.a.s); pr.appendChild(s); }
+        z.appendChild(was); z.appendChild(pr);
+        liste.appendChild(z);
+      });
+      box.appendChild(liste);
+    }
+    ziel.appendChild(box);
+  });
+
+  const fehler = ANGEBOTE.maerkte.filter(m=>m.fehler).map(m=>m.name);
+  const stand = ANGEBOTE.stand ? new Date(ANGEBOTE.stand) : null;
+  $("preiseFuss").textContent =
+    "Nur Prospektpreise, ohne App- und Kartenpreise. „ähnlich“: Der Name steckt in einem längeren Wort, bitte prüfen." +
+    (stand ? " Stand: "+stand.toLocaleDateString("de-DE")+" "+stand.toLocaleTimeString("de-DE",{hour:"2-digit",minute:"2-digit"})+"." : "") +
+    (fehler.length ? " Beim letzten Abruf fehlgeschlagen: "+fehler.join(", ")+" (ältere Daten)." : "");
+}
+$("preiseDiese").onclick = ()=>{ preiseWoche = 0; preiseZeichnen(); };
+$("preiseNaechste").onclick = ()=>{ preiseWoche = 1; preiseZeichnen(); };
+$("preiseZu").onclick = blattSchliessen;
 
 /* Offene Artikel als Text, nach Gruppen und Sorten – für WhatsApp, Nachrichten, Mail */
 async function zettelTeilen(){

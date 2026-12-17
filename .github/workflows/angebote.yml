@@ -1,0 +1,47 @@
+# Holt täglich die Prospektangebote (angebote/abruf.py) und legt sie als angebote.json
+# in den Branch „angebote-daten“. Die App liest die Datei von dort.
+# Läuft nur, wenn diese Datei im Standard-Branch (main) liegt. Von Hand: Actions → Angebote holen → Run workflow.
+name: Angebote holen
+
+on:
+  schedule:
+    - cron: "17 4 * * *"     # täglich 04:17 UTC; Globus und Aldi zeigen die nächste Woche ab Donnerstag
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: angebote
+  cancel-in-progress: false
+
+jobs:
+  holen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Daten-Branch bereitstellen
+        run: |
+          if git fetch --depth=1 origin angebote-daten; then
+            git worktree add daten FETCH_HEAD
+            git -C daten switch -c angebote-daten
+          else
+            git worktree add --orphan -b angebote-daten daten
+          fi
+
+      - name: Angebote abrufen
+        env:
+          MAERKTE: ${{ secrets.MAERKTE }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python3 angebote/abruf.py daten/angebote.json
+
+      - name: Speichern
+        working-directory: daten
+        run: |
+          git add -A
+          if git diff --cached --quiet; then echo "Keine Änderung."; exit 0; fi
+          git -c user.name="angebote-bot" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Angebote $(date -u +%F)"
+          git push origin angebote-daten

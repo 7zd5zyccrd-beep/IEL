@@ -1,0 +1,10 @@
+{
+  "_hinweis": "Vorlage. Die echte Liste steht NICHT im Repository, sondern im GitHub-Secret MAERKTE (oder lokal in angebote/maerkte.json, die nicht eingecheckt wird). name wird in der App angezeigt und ist öffentlich lesbar, also ohne Ort. globus.markt: Kürzel aus dem Pfad der Prospektseite (globus.de/<ort>/aktuelles-prospekt.php -> faltblatt_online/<woche>/<kürzel>/). kaufland.markt: Filialnummer wie DE1234 (filiale.kaufland.de -> Filiale wählen).",
+  "maerkte": [
+    {"kette": "globus", "markt": "xyz", "name": "Globus"},
+    {"kette": "kaufland", "markt": "DE0000", "name": "Kaufland"},
+    {"kette": "lidl", "name": "Lidl"},
+    {"kette": "aldi-nord", "name": "Aldi Nord"},
+    {"kette": "penny", "name": "Penny"}
+  ]
+}
