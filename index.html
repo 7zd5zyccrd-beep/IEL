@@ -1598,11 +1598,13 @@ function preiseZeichnen(){
   });
 
   const fehler = ANGEBOTE.maerkte.filter(m=>m.fehler).map(m=>m.name);
+  const teilweise = ANGEBOTE.maerkte.filter(m=>m.hinweis).map(m=>m.name);
   const stand = ANGEBOTE.stand ? new Date(ANGEBOTE.stand) : null;
   $("preiseFuss").textContent =
     "Nur Prospektpreise, ohne App- und Kartenpreise. „ähnlich“: Der Name steckt in einem längeren Wort, bitte prüfen." +
     (stand ? " Stand: "+stand.toLocaleDateString("de-DE")+" "+stand.toLocaleTimeString("de-DE",{hour:"2-digit",minute:"2-digit"})+"." : "") +
-    (fehler.length ? " Beim letzten Abruf fehlgeschlagen: "+fehler.join(", ")+" (ältere Daten)." : "");
+    (fehler.length ? " Beim letzten Abruf fehlgeschlagen: "+fehler.join(", ")+" (ältere Daten)." : "") +
+    (teilweise.length ? " Erst teilweise gelesen: "+teilweise.join(", ")+", der Rest folgt in den nächsten Tagen." : "");
 }
 $("preiseDiese").onclick = ()=>{ preiseWoche = 0; preiseZeichnen(); };
 $("preiseNaechste").onclick = ()=>{ preiseWoche = 1; preiseZeichnen(); };

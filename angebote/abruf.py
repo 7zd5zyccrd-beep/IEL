@@ -13,7 +13,6 @@ Sprachmodell (Gemini, Schlüssel in GEMINI_API_KEY). Gelesene Prospekte werden i
 <ausgabeordner>/gelesen/ zwischengespeichert und nicht erneut bezahlt.
 """
 import base64
-import concurrent.futures
 import hashlib
 import os
 import datetime as dt
@@ -161,16 +160,18 @@ def penny(markt):
 
 
 # ---------------------------------------------------------------- Prospektbilder (Kaufland, Lidl)
-LESEN = """Du liest eine Seite aus einem deutschen Supermarkt-Prospekt. Gib ausschließlich JSON zurück:
-{"angebote":[{"marke":"","produkt":"","menge":"","grundpreis":"","preis":0.0,"normalpreis":null,"nur_mit_app":false,"von":null,"bis":null}]}
+LESEN = """Du bekommst %(n)s Seite(n) aus einem deutschen Supermarkt-Prospekt. Lies ALLE Seiten. Gib ausschließlich JSON zurück:
+{"angebote":[{"marke":"","produkt":"","zusatz":"","menge":"","grundpreis":"","preis":0.0,"normalpreis":null,"nur_mit_app":false,"von":null,"bis":null}]}
 Regeln:
+- produkt: nur der groß gedruckte Produktname (z. B. "Eis", "Haltbare Vollmilch", "Classic Pasta"), ohne Marke.
+  Beschreibungen wie "versch. Sorten", Fettgehalt, Herkunft, "gekühlt" gehören in zusatz.
 - preis ist der Preis, den JEDER ohne App, Kundenkarte oder Bonusprogramm zahlt.
 - Preise mit "XTRA", "Kaufland Card", "Lidl Plus", "mit App", "App-Preis", "Coupon" o. ä. sind KEINE normalen Preise.
   Steht beim Artikel zusätzlich ein normaler Preis, nimm nur diesen (nur_mit_app=false) und lass den App-/Kartenpreis weg.
   Gibt es nur einen App-/Kartenpreis, setze nur_mit_app=true.
 - normalpreis = durchgestrichener Preis / UVP / "statt", falls angegeben, sonst null.
 - von/bis als JJJJ-MM-TT, wenn auf der Seite ein Zeitraum steht (Jahr: %(jahr)s), sonst null.
-- Jeden Artikel nur einmal. Nichts erfinden; Unleserliches weglassen. Seiten ohne Angebote: {"angebote":[]}"""
+- Jeden Artikel nur einmal. Nichts erfinden; Unleserliches weglassen. Keine Angebote: {"angebote":[]}"""
 
 # Seiten, die sicher keine Lebensmittel-/Drogerie-Angebote ohne App enthalten (nach der Seitenbeschreibung)
 NICHT_LESEN = re.compile(
@@ -179,69 +180,113 @@ NICHT_LESEN = re.compile(
     r"fanartikel|gesellschaftsspiel|puzzle|geschenkidee|kaufland card|kaufland-app|lidl plus|app-vorteil|"
     r"coupon|gewinnspiel|kostüm|rennbahn|disney|harry potter|barbie|minecraft|partyspiel|party-gadget|"
     r"rückseite|reise|möbel|garten|baumarkt|pflanzen und blumen|tarif", re.I)
+SEITEN_JE_ANFRAGE = 4
+# Das kostenlose Gemini-Kontingent erlaubt nur wenige Anfragen am Tag; was fehlt, liest der nächste Lauf
+BUDGET = {"rest": int(os.environ.get("GEMINI_MAX_ANFRAGEN", "18"))}
 
 
-def gemini(bild, jahr):
+class KontingentErschoepft(Exception):
+    pass
+
+
+def gemini(bilder, jahr):
     schluessel = os.environ.get("GEMINI_API_KEY")
     if not schluessel:
         raise RuntimeError("GEMINI_API_KEY fehlt")
     modell = os.environ.get("GEMINI_MODELL", "gemini-flash-latest")
-    body = {"contents": [{"parts": [{"text": LESEN % {"jahr": jahr}},
-                                    {"inline_data": {"mime_type": "image/jpeg",
-                                                     "data": base64.b64encode(bild).decode()}}]}],
+    teile = [{"text": LESEN % {"jahr": jahr, "n": len(bilder)}}]
+    teile += [{"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(b).decode()}} for b in bilder]
+    body = {"contents": [{"parts": teile}],
             "generationConfig": {"response_mime_type": "application/json", "temperature": 0}}
     for versuch in range(4):
+        if BUDGET["rest"] <= 0:
+            raise KontingentErschoepft("Tagesbudget aufgebraucht")
+        BUDGET["rest"] -= 1
         req = urllib.request.Request(
             f"https://generativelanguage.googleapis.com/v1beta/models/{modell}:generateContent",
             data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": schluessel})
         try:
-            with urllib.request.urlopen(req, timeout=240) as r:
+            with urllib.request.urlopen(req, timeout=300) as r:
                 antwort = json.load(r)
             text = antwort["candidates"][0]["content"]["parts"][0]["text"]
             return json.loads(text).get("angebote", [])
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, KeyError, ValueError) as f:
-            if versuch == 3:
-                raise RuntimeError(f"Sprachmodell: {f}") from f
-            time.sleep(10 * (versuch + 1))
+        except urllib.error.HTTPError as f:
+            meldung = f.read().decode("utf-8", "replace")
+            if f.code == 429 and "per day" in meldung.lower():
+                BUDGET["rest"] = 0
+                raise KontingentErschoepft("Tageskontingent von Gemini erschöpft") from f
+            fehler = f"HTTP {f.code}"
+        except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError) as f:
+            fehler = str(f)
+        if versuch == 3:
+            raise RuntimeError(f"Sprachmodell: {fehler}")
+        time.sleep(30 * (versuch + 1))
     return []
 
 
-def prospekt_lesen(kennung, region, cache):
-    """Ein Prospekt der Schwarz-Gruppe (Lidl/Kaufland): Seitenbilder lesen lassen, Ergebnis zwischenspeichern."""
-    datei = cache / (hashlib.sha1(f"{kennung}|{region}".encode()).hexdigest()[:16] + ".json")
-    if datei.exists():
-        return json.loads(datei.read_text("utf-8"))["angebote"]
-    daten = json.loads(holen(f"https://endpoints.leaflets.schwarz/v4/flyer?flyer_identifier={kennung}&region_id={region}"))
-    f = daten.get("flyer") or {}
-    if not f.get("pages"):
+def _angebot(a, von, bis):
+    """Rohzeile des Sprachmodells -> Angebot; None, wenn App-/Kartenpreis oder unbrauchbar."""
+    if a.get("nur_mit_app") or not isinstance(a.get("preis"), (int, float)) or not a["preis"]:
         return None
-    von, bis = f.get("offerStartDate"), f.get("offerEndDate")
-    jahr = (von or dt.date.today().isoformat())[:4]
-    seiten = [s for s in f["pages"] if not NICHT_LESEN.search(s.get("altText") or "")]
+    marke, produkt = sauber(a.get("marke")), sauber(a.get("produkt"))
+    titel = produkt if marke.lower() in produkt.lower() else sauber(f"{marke} {produkt}")
+    if not titel:
+        return None
+    zusatz = " · ".join(x for x in (sauber(a.get("menge")), sauber(a.get("zusatz")), sauber(a.get("grundpreis"))) if x)
+    statt = a.get("normalpreis")
+    return {"t": titel, "z": zusatz, "p": float(a["preis"]),
+            "s": float(statt) if isinstance(statt, (int, float)) and statt > a["preis"] else None,
+            "von": a.get("von") or von, "bis": a.get("bis") or bis}
 
-    def eine(seite):
-        bild = holen(seite.get("zoom") or seite["image"], roh=True)
-        return gemini(bild, jahr)
 
-    angebote, gesehen = [], set()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        for liste in pool.map(eine, seiten):
-            for a in liste:
-                if a.get("nur_mit_app") or a.get("preis") in (None, 0):
-                    continue
-                marke, produkt = sauber(a.get("marke")), sauber(a.get("produkt"))
-                titel = produkt if marke.lower() in produkt.lower() else sauber(f"{marke} {produkt}")
-                schluessel = (titel.lower(), sauber(a.get("menge")).lower())
-                if not titel or schluessel in gesehen:
-                    continue
-                gesehen.add(schluessel)
-                zusatz = " · ".join(x for x in (sauber(a.get("menge")), sauber(a.get("grundpreis"))) if x)
-                angebote.append({"t": titel, "z": zusatz, "p": float(a["preis"]),
-                                 "s": float(a["normalpreis"]) if a.get("normalpreis") else None,
-                                 "von": a.get("von") or von, "bis": a.get("bis") or bis})
+def prospekt_lesen(kennung, region, cache):
+    """Ein Prospekt der Schwarz-Gruppe (Lidl/Kaufland): Seitenbilder in Vierergruppen lesen lassen.
+    Jede gelesene Gruppe wird sofort zwischengespeichert; ein abgebrochener Lauf macht beim nächsten Mal weiter.
+    Gibt (angebote, fertig) zurück."""
     cache.mkdir(parents=True, exist_ok=True)
-    datei.write_text(json.dumps({"bis": bis, "angebote": angebote}, ensure_ascii=False), "utf-8")
-    return angebote
+    datei = cache / (hashlib.sha1(f"{kennung}|{region}".encode()).hexdigest()[:16] + ".json")
+    stand = json.loads(datei.read_text("utf-8")) if datei.exists() else {}
+    if not stand.get("fertig"):
+        daten = json.loads(holen(f"https://endpoints.leaflets.schwarz/v4/flyer?flyer_identifier={kennung}&region_id={region}"))
+        f = daten.get("flyer") or {}
+        if not f.get("pages"):
+            return [], True
+        stand.update(von=f.get("offerStartDate"), bis=f.get("offerEndDate"))
+        stand.setdefault("gruppen", {})
+        jahr = (stand["von"] or dt.date.today().isoformat())[:4]
+        seiten = [x for x in f["pages"] if not NICHT_LESEN.search(x.get("altText") or "")]
+        gruppen = [seiten[i:i + SEITEN_JE_ANFRAGE] for i in range(0, len(seiten), SEITEN_JE_ANFRAGE)]
+        try:
+            for gruppe in gruppen:
+                schluessel = ",".join(str(x["number"]) for x in gruppe)
+                if schluessel in stand["gruppen"]:
+                    continue
+                bilder = [holen(x.get("zoom") or x["image"], roh=True) for x in gruppe]
+                stand["gruppen"][schluessel] = gemini(bilder, jahr)
+                datei.write_text(json.dumps(stand, ensure_ascii=False), "utf-8")
+            stand["fertig"] = True
+        except (KontingentErschoepft, RuntimeError) as f:
+            print(f"  {f}", file=sys.stderr)
+        datei.write_text(json.dumps(stand, ensure_ascii=False), "utf-8")
+    angebote, gesehen = [], set()
+    for liste in stand.get("gruppen", {}).values():
+        for roh in liste:
+            a = _angebot(roh, stand.get("von"), stand.get("bis"))
+            if not a or (a["t"].lower(), a["z"].lower()) in gesehen:
+                continue
+            gesehen.add((a["t"].lower(), a["z"].lower()))
+            angebote.append(a)
+    return angebote, bool(stand.get("fertig"))
+
+
+def prospekte_lesen(kennungen, cache):
+    """Mehrere Prospekte. Gibt (angebote, nicht fertig gelesene) zurück."""
+    angebote, offen = [], 0
+    for kennung, region in kennungen:
+        liste, fertig = prospekt_lesen(kennung, region, cache)
+        angebote += liste
+        offen += 0 if fertig else 1
+    return angebote, offen
 
 
 def kaufland(markt, cache):
@@ -251,23 +296,20 @@ def kaufland(markt, cache):
     kennungen = sorted(set(re.findall(r"leaflets\.kaufland\.com/de-DE/(DE_de_KDZ\d*_\d+_D\d+-P)/ar/(\d+)", seite)))
     if not kennungen:
         raise RuntimeError("kein Prospekt auf der Filialseite")
-    angebote = []
-    for kennung, region in kennungen:
-        angebote += prospekt_lesen(kennung, region, cache) or []
-    return angebote
+    return prospekte_lesen(kennungen, cache)
 
 
 def lidl(markt, cache):
     """Aktionsprospekte von lidl.de (diese und kommende Woche); Kennung enthält den Zeitraum."""
     seite = holen("https://www.lidl.de/c/online-prospekte/s10005610")
     heute = dt.date.today()
-    angebote = []
+    kennungen = []
     for kennung in sorted(set(re.findall(r"/l/prospekte/(aktionsprospekt-(\d\d)-(\d\d)-(\d{4})-(\d\d)-(\d\d)-(\d{4})-[0-9a-f]+)/", seite))):
         k, t1, m1, j1, t2, m2, j2 = kennung
         anfang, ende = dt.date(int(j1), int(m1), int(t1)), dt.date(int(j2), int(m2), int(t2))
         if ende >= heute and anfang <= heute + dt.timedelta(days=13):
-            angebote += prospekt_lesen(k, "0", cache) or []
-    return angebote
+            kennungen.append((k, "0"))
+    return prospekte_lesen(kennungen, cache)
 
 
 KETTEN = {"globus": globus, "aldi-nord": aldi_nord, "penny": penny, "kaufland": kaufland, "lidl": lidl}
@@ -295,11 +337,16 @@ def main():
                             if sum(1 for x in einstellung["maerkte"] if x["kette"] == m["kette"]) > 1 else "")
         eintrag = {"id": mid, "name": m["name"], "kette": m["kette"]}
         try:
-            liste = KETTEN[m["kette"]](m, cache) if m["kette"] in MIT_CACHE else KETTEN[m["kette"]](m)
-            if not liste:
+            offen = 0
+            if m["kette"] in MIT_CACHE:
+                liste, offen = KETTEN[m["kette"]](m, cache)
+            else:
+                liste = KETTEN[m["kette"]](m)
+            if not liste and not offen:
                 raise RuntimeError("keine Angebote gefunden")
             liste = [dict(a, m=mid) for a in liste if (a.get("bis") or heute) >= heute]
-            eintrag.update(stand=dt.datetime.now().isoformat(timespec="minutes"), anzahl=len(liste), fehler=None)
+            eintrag.update(stand=dt.datetime.now().isoformat(timespec="minutes"), anzahl=len(liste), fehler=None,
+                           hinweis="Prospekt erst teilweise gelesen, der Rest folgt beim nächsten Abruf" if offen else None)
             angebote += liste
         except Exception as f:  # noqa: BLE001 – ein Markt darf die anderen nicht aufhalten
             print(f"{mid}: {f}", file=sys.stderr)
